@@ -6,6 +6,7 @@
     python update_data.py                  # 用当日行情 + 交易所最新官方份额更新 data/snapshot.js
     python update_data.py --date 20261223  # 指定交易日（用于补跑）
     python update_data.py --cloud-sql out.sql  # 同时导出云服务份额同步 SQL（无需重新部署页面）
+    python update_data.py --share-only --cloud-sql out.sql  # 次日早间补跑：只补官方份额与申赎，不动收盘行情
 
 数据源（全部公开、免鉴权）：
     - 腾讯行情 qt.gtimg.cn          当日价、成交额、内外盘、实时份额参考
@@ -21,6 +22,8 @@
        本地漏跑可自愈；真实缺数仍记录于 shares_gaps，不插值、不编造。
     4. 任一关键接口失败、最新官方份额不足 24 只或行情/日内分布不足 24 只时中止写入，
        不覆盖既有快照。
+    5. 交易所 T 日份额于 T+1 早间定稿，故收盘同步之外另设 --share-only 早间补跑：
+       只合并官方份额并按最新两个官方份额日重算申赎，保留 T 日收盘行情与日内分布。
 """
 
 import argparse
@@ -77,6 +80,27 @@ def save_snapshot(snap):
         f.write(text)
     os.replace(tmp, SNAP)
     return len(text)
+
+
+def shares_history_note(H, all_codes):
+    """份额历史口径说明：同时给出 24 支共同可比区间，避免不同样本数混入"""
+    hk = sorted(H)
+    full = [d for d in hk if all(H[d].get(c) is not None for c in all_codes)]
+    if not full:
+        return '连续日度份额记录范围 %s ~ %s（%d 个交易日，官方口径），暂无 24 支齐备日' % (hk[0], hk[-1], len(hk))
+    return ('连续日度份额记录 %s ~ %s（%d 个交易日，官方口径）；'
+            '全部 24 支共同可比区间 %s ~ %s（%d 个交易日），此前仅收录已有官方份额的标的，不混入不同样本数；'
+            '缺失区间见 shares_gaps'
+            % (hk[0], hk[-1], len(hk), full[0], full[-1], len(full)))
+
+
+def write_cloud_sql(snap, path):
+    shares_sql, amount_sql, metrics_sql = cloud_sql_statements(snap)
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write('-- 1) 同步官方日度份额\n' + shares_sql + ';\n\n'
+                '-- 2) 同步全天成交额\n' + amount_sql + ';\n\n'
+                '-- 3) 同步当日指标\n' + metrics_sql + ';\n')
+    print('云端同步 SQL 已生成：%s（共 3 条，通过云服务管理通道执行，无需重新部署页面）' % path)
 
 
 def cloud_sql_statements(snap, days=3):
@@ -283,10 +307,59 @@ def fetch_official_shares(all_codes, end_date):
     return out
 
 
+def run_share_only(snap, all_codes, cloud_sql_path, date_arg=''):
+    """次日早间补跑：交易所 T 日份额于 T+1 早间定稿，只补官方份额与申赎，不动收盘行情"""
+    end_date = date_arg or datetime.now(BJ).strftime('%Y%m%d')
+    print('[早间份额补跑] 拉取沪深交易所官方日度份额（截至 %s）...' % end_date)
+    official = fetch_official_shares(all_codes, end_date)
+    if not official:
+        raise RuntimeError('官方份额接口无返回，拒绝写入')
+    today = datetime.now(BJ).strftime('%Y%m%d')
+    future = [d for d in official if d > today]
+    if future:
+        raise RuntimeError('官方份额出现晚于当日的日期 %s，拒绝写入' % max(future))
+    latest_official = max(official)
+    if len(official[latest_official]) < len(all_codes):
+        raise RuntimeError('最新官方份额 %s 仅 %d/%d 只，拒绝写入'
+                           % (latest_official, len(official[latest_official]), len(all_codes)))
+    # 只合并 24/24 完整的交易日，部分缺数日不覆盖既有历史
+    ok_days = sorted(d for d, row in official.items() if len(row) == len(all_codes))
+    H = snap.setdefault('shares_history', {})
+    for day in ok_days:
+        H[day] = official[day]
+    full_days = sorted(d for d, row in H.items() if len(row) == len(all_codes))
+    if len(full_days) < 2:
+        raise RuntimeError('24 支齐备交易日不足 2 日，拒绝写入')
+    last_day, prev_day = full_days[-1], full_days[-2]
+    gap_free = not (snap.get('shares_gaps') or [])
+    ready = (last_day == snap['trade_date']) and gap_free
+    for it in snap['items']:
+        c = it['code']
+        ps, cs = H[prev_day].get(c), H[last_day].get(c)
+        it['prev_shares'] = round(ps * 1e8) if ps is not None else None
+        it['prev_share_date'] = prev_day if ps is not None else None
+        it['subscr_net_yi'] = (round((cs - ps) * it['price'], 2)
+                               if (ready and ps is not None and cs is not None and it.get('price')) else None)
+    snap['prev_share_date'] = prev_day if ready else last_day
+    snap['generated_at'] = datetime.now(BJ).strftime('%Y-%m-%d %H:%M:%S')
+    notes = snap.setdefault('data_notes', {})
+    notes['shares_history'] = shares_history_note(H, all_codes)
+    size = save_snapshot(snap)
+    print('完成：%s，快照 %d 字节，24 支齐备 %d 日（最新 %s，申赎基准 %s，%s）'
+          % (SNAP, size, len(full_days), last_day, prev_day, '申赎已重算' if ready else '申赎待收盘同步对齐'))
+    if cloud_sql_path:
+        write_cloud_sql(snap, cloud_sql_path)
+    if not ready:
+        print('提示：最新官方份额 %s 与快照交易日 %s 不一致，申赎留待收盘同步后重算'
+              % (last_day, snap['trade_date']))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--date', default='', help='交易日 YYYYMMDD，默认腾讯行情返回日期')
     ap.add_argument('--cloud-sql', default='', help='导出云服务份额同步 SQL 到指定文件')
+    ap.add_argument('--share-only', action='store_true',
+                    help='次日早间补跑：只补官方份额与申赎，不覆盖收盘行情与日内分布')
     args = ap.parse_args()
 
     snap = load_snapshot()
@@ -294,6 +367,10 @@ def main():
     assert len(items) == 24, 'ETF 数量不是 24，已中止以防误覆盖'
     assert len({it['code'] for it in items}) == 24, 'ETF 代码重复'
     all_codes = [it['code'] for it in items]
+
+    if args.share_only:
+        run_share_only(snap, all_codes, args.cloud_sql, args.date)
+        return
 
     print('[1/4] 拉取腾讯行情（24 只）...')
     quotes = fetch_quotes([it['tcode'] for it in items])
@@ -404,7 +481,6 @@ def main():
     backfill_end = ok_days[-1] if ok_days else latest_official
     gaps[:] = [g for g in gaps if not (g.get('start') and g['start'] <= backfill_end)]
     snap.pop('shares_gap', None)
-    hk = sorted(H.keys())
     snap['data_notes'] = {
         'avg20_yi': '最近 20 个完整交易日全天成交额均值（新浪 5 分钟 K 汇总）',
         'shape': '最近 20 个完整交易日 09:35~15:00 日内累计成交额占比均值',
@@ -412,8 +488,7 @@ def main():
         'tail_ratio_base': '最近 20 个完整交易日尾盘半小时成交额占比均值',
         'hist': '最近 30 个完整交易日成交额',
         'subscr_net_yi': '仅在当日官方份额已公布且存在连续上一交易日官方份额时计算，口径为份额差×当日价',
-        'shares_history': '连续日度份额记录范围 %s ~ %s（%d 个交易日，官方口径），缺失区间见 shares_gaps'
-                          % (hk[0], hk[-1], len(hk)),
+        'shares_history': shares_history_note(H, all_codes),
         'huijin_yi': '2025 年报历史标签，2026-05-01 起定期报告不再强制披露前十大持有人，不可更新',
     }
 
@@ -421,12 +496,7 @@ def main():
     print('完成：%s，快照 %d 字节，24 只 ETF，shares_history %d 日（最新 %s）'
           % (SNAP, size, len(H), latest_official))
     if args.cloud_sql:
-        shares_sql, amount_sql, metrics_sql = cloud_sql_statements(snap)
-        with open(args.cloud_sql, 'w', encoding='utf-8', newline='\n') as f:
-            f.write('-- 1) 同步官方日度份额\n' + shares_sql + ';\n\n'
-                    '-- 2) 同步全天成交额\n' + amount_sql + ';\n\n'
-                    '-- 3) 同步当日指标\n' + metrics_sql + ';\n')
-        print('云端同步 SQL 已生成：%s（共 3 条，通过云服务管理通道执行，无需重新部署页面）' % args.cloud_sql)
+        write_cloud_sql(snap, args.cloud_sql)
     if gap:
         print('提示：检测到份额历史断档 %s → %s，已在 shares_gaps 中显式标注' % (between[0], between[-1]))
 
