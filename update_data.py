@@ -213,16 +213,19 @@ def fetch_sina(item):
     complete = []
     for day in sorted(by_day.keys()):
         m, mv = by_day[day], vol_by_day.get(day, {})
-        if not all(t in m for t in SHAPE_TIMES):
+        # 低流动性标的某些 5 分钟时段无成交，新浪不返回该柱（并非缺数）。
+        # 判据：须有 09:35 首柱与 15:00 末柱（据此排除窗口首日截断与盘中未收盘日），
+        # 中间缺失时点视为该时段无成交、金额与成交量记 0。
+        if '09:35' not in m or '15:00' not in m:
             continue
-        tot = sum(m[t] for t in SHAPE_TIMES)
+        tot = sum(m.get(t, 0.0) for t in SHAPE_TIMES)
         if tot <= 0:
             continue
         cum, sacc = 0.0, []
         for t in SHAPE_TIMES:
-            cum += m[t]
+            cum += m.get(t, 0.0)
             sacc.append([t, round(cum / tot, 5)])
-        tail = sum(m[t] for t in SHAPE_TIMES[-6:]) / tot
+        tail = sum(m.get(t, 0.0) for t in SHAPE_TIMES[-6:]) / tot
         lots = sum(mv.get(t, 0.0) for t in SHAPE_TIMES) / 100.0   # 股 → 手
         complete.append({'date': day, 'amount_yi': round(tot / 1e8, 4),
                          'volume_lots': round(lots), 'shape': sacc, 'tail': tail})
