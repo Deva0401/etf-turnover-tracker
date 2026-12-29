@@ -122,7 +122,9 @@ def cloud_sql_statements(snap, days=3):
                   + ','.join(svals)
                   + ' ON CONFLICT (trade_date, code) DO UPDATE SET shares_yi = EXCLUDED.shares_yi')
 
-    # 最近 days 个完整交易日的 24 只全天成交额（来自新浪 5 分钟 K 汇总）
+    # 最近 days 个交易日全天成交额（来自新浪 5 分钟 K 汇总）
+    # 个别标的可能因源头 5 分钟 K 缺数而少一日，按「已有行尽量写入、缺只跳过」处理，
+    # 不因单只缺数阻塞份额与指标的云端同步
     amt_by_day = {}
     for it in items:
         for row in it.get('hist') or []:
@@ -132,12 +134,11 @@ def cloud_sql_statements(snap, days=3):
     avals = []
     for day in sorted(amt_by_day)[-days:]:
         row = amt_by_day[day]
-        if not all(c in row for c in all_codes):
-            continue
         for c in all_codes:
-            avals.append("('%s','%s',%s)" % (day, c, row[c]))
+            if c in row:
+                avals.append("('%s','%s',%s)" % (day, c, row[c]))
     if not avals:
-        raise RuntimeError('没有完整交易日成交额可供云端同步')
+        raise RuntimeError('没有可用成交额数据可供云端同步')
     amount_sql = ('INSERT INTO etf_amount_daily (trade_date, code, amount_yi) VALUES '
                   + ','.join(avals)
                   + ' ON CONFLICT (trade_date, code) DO UPDATE SET amount_yi = EXCLUDED.amount_yi')
